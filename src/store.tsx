@@ -3,19 +3,22 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from 'react'
 import type { AppState, CompetitionState, Match, Player, Team } from './types'
-import { LocalRepository, prepareImportData, preservePreImportBackup, type DurableSaveResult } from './lib/repository'
+import { LocalDataError, LocalRepository, prepareImportData, preservePreImportBackup, type DurableSaveResult } from './lib/repository'
 import { STATIC_TEAMS, currentStaticTeams, withStaticTeams } from './data/teams'
 import { assertRosterCapacity, currentTeamIds } from './lib/roster'
 import { applySquadImport, type SquadImportItem } from './lib/squadImport'
 import { SyncManager } from './lib/sync'
 import { useAuth } from './lib/auth'
-import { BootstrapShell, StartupRecovery } from './components/StartupBoundary'
+import { isCloudSyncEnabled } from './lib/supabase'
+import { BootstrapShell, StartupRecovery, useStartupMode } from './components/StartupBoundary'
+import { singleFlight } from './lib/startup'
 import { reconcileCompetitionRevisions, reviseChangedMatch, sameRawFootballValue, sameRawMatch, type CompetitionRevisions } from './engine/competitionRevision'
 import { clearGlobalRankingCache } from './engine/stats'
 import { competitionMutationSafety, reconcileChampionsPairingIds, reconcileSeasonCompletionMarkers } from './engine/competition'
@@ -30,6 +33,8 @@ type StoreSnapshot = { data: AppState; competitionRevisions: CompetitionRevision
 type MatchSaveResult = DurableSaveResult & { superseded?: true }
 
 interface StoreValue extends AppState {
+  readOnly: boolean
+  recovery?: { code: string; elapsed: number; retry: () => void }
   competitionRevisions: CompetitionRevisions
   competitionCacheOwner: object
   teamCatalogRevision: number
@@ -84,11 +89,18 @@ function reconcileRepositorySnapshot(current: StoreSnapshot, incoming: AppState)
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth()
+  const { safeMode } = useStartupMode()
   const competitionCacheOwner = useMemo(() => ({}), [])
   const [snapshot, setSnapshot] = useState<StoreSnapshot>({ data: { teams: STATIC_TEAMS, players: [], matches: [], competitionStates: [] }, competitionRevisions: {}, teamCatalogRevision: 0 })
   const state = snapshot.data
   const [hydration, setHydration] = useState<'loading' | 'ready' | 'error'>('loading')
   const [attempt, setAttempt] = useState(0)
+  const retryHydration = useCallback(() => setAttempt(value => value + 1), [])
+  const [readData] = useState(() => singleFlight(() => LocalRepository.loadAppState()))
+  const [storageDiagnostic, setStorageDiagnostic] = useState({ code: 'LOCAL_DATA_LOAD_FAILED', elapsed: 0 })
+  const [readOnly, setReadOnly] = useState(false)
+  const recoverySeen = useRef(false)
+  const canWrite = useRef(false)
   const [persistenceStatus, setPersistenceStatus] = useState<'saved' | 'pending' | 'error'>('saved')
   const snapshotRef = useRef(snapshot)
   const persistenceQueue = useRef(createPersistenceQueue(LocalRepository.saveAppState))
@@ -110,10 +122,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const persistLatest = useCallback((read: () => AppState, valid?: () => boolean, onSaved?: (next: AppState) => void, track = true, sync = true) => {
+    if (!canWrite.current) return Promise.reject(new Error('Local data is read-only.'))
     const epoch = persistenceEpoch.current
     const request = track ? ++saveRequest.current : saveRequest.current
     if (track) { unsaved.current = true; setPersistenceStatus('pending') }
-    return persistenceQueue.current.enqueueLatest(read, () => epoch === persistenceEpoch.current && (!valid || valid()), next => {
+    return persistenceQueue.current.enqueueLatest(read, () => canWrite.current && epoch === persistenceEpoch.current && (!valid || valid()), next => {
       const prior = verifiedState.current
       verifiedState.current = next
       onSaved?.(next)
@@ -134,39 +147,56 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true
+    const started = performance.now()
     const load = async () => {
       setHydration('loading')
       try {
-        const saved = await LocalRepository.getAppState()
-        if (active && saved) {
-          const reconciled = sanitizeDraftLifecycle(reconcilePersistedState(reconcileTeamCatalog(saved)))
-          verifiedState.current = saved
-          publishSnapshot(reconcileRepositorySnapshot(snapshotRef.current, reconciled))
-          if (reconciled !== saved) void persistLocal(reconciled).catch(() => console.error('[Football Tracker storage] Catalog update deferred.'))
+        const first = await readData().catch(error => {
+          if (error instanceof LocalDataError && /^INDEXEDDB_/.test(error.code)) return error
+          throw error
+        })
+        if (!active) return
+        const result = first instanceof LocalDataError ? await readData() : first
+        if (!active) return
+        const { state: saved, mode, code } = result
+        if (!saved && recoverySeen.current) {
+          setStorageDiagnostic({ code: 'RECOVERY_COPY_UNAVAILABLE', elapsed: performance.now() - started })
+          setHydration('ready')
+          return
         }
-      } catch {
-        // Do not replace potentially recoverable durable data with an empty
-        // snapshot after a browser storage/privacy failure.
-        if (active) setHydration('error')
-        console.error('[Football Tracker storage] Local hydration failed.')
-        return
-      } finally {
-        if (active) setHydration(current => current === 'loading' ? 'ready' : current)
+        recoverySeen.current = mode === 'read-only'
+        if (saved) {
+          verifiedState.current = saved
+          publishSnapshot(reconcileRepositorySnapshot(snapshotRef.current, reconcileTeamCatalog(saved)))
+        }
+        setReadOnly(mode === 'read-only')
+        if (code) setStorageDiagnostic({ code, elapsed: performance.now() - started })
+        setHydration('ready')
+      } catch (error) {
+        if (!active) return
+        setStorageDiagnostic({ code: error instanceof LocalDataError ? error.code : 'LOCAL_DATA_LOAD_FAILED', elapsed: performance.now() - started })
+        setHydration('error')
       }
     }
     void load()
     return () => { active = false }
-  }, [attempt, persistLocal, publishSnapshot])
+  }, [attempt, readData, publishSnapshot])
+
+  useLayoutEffect(() => {
+    canWrite.current = hydration === 'ready' && !readOnly && !safeMode
+    return () => { canWrite.current = false }
+  }, [hydration, readOnly, safeMode])
 
   useEffect(() => {
-    if (hydration !== 'ready' || !user) return
+    if (!isCloudSyncEnabled || hydration !== 'ready' || !user || readOnly || safeMode) return
+    let active = true
     const sync = async () => {
       try {
         const before = snapshotRef.current
         if (unsaved.current || draftTimer.current) return
         await SyncManager.syncNow()
         const restored = await LocalRepository.getAppState()
-        if (restored && snapshotRef.current === before && !unsaved.current && !draftTimer.current) {
+        if (active && restored && snapshotRef.current === before && !unsaved.current && !draftTimer.current) {
           const reconciled = sanitizeDraftLifecycle(reconcilePersistedState(reconcileTeamCatalog(restored)))
           verifiedState.current = restored
           publishSnapshot(reconcileRepositorySnapshot(snapshotRef.current, reconciled))
@@ -180,10 +210,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     void sync()
     const onOnline = () => { void sync() }
     window.addEventListener('online', onOnline)
-    return () => window.removeEventListener('online', onOnline)
-  }, [hydration, user?.id, persistLocal, publishSnapshot])
+    return () => { active = false; window.removeEventListener('online', onOnline) }
+  }, [hydration, user?.id, persistLocal, publishSnapshot, readOnly, safeMode])
 
   const update = useCallback(function update(fn: (prev: AppState) => AppState, revise?: (current: StoreSnapshot, prev: AppState, next: AppState) => Pick<StoreSnapshot, 'competitionRevisions' | 'teamCatalogRevision'>) {
+    if (!canWrite.current) return
     // Keep the import replacement atomic while preserving edits requested
     // during its write. Replay their transformations against its final state.
     if (importing.current) { afterImport.current.push(() => update(fn, revise)); return }
@@ -199,6 +230,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const saveMatchDurably = useCallback((match: Match) => measureInDevelopment('saveMatchDurably', async () => {
     if (importBarrier.current) await importBarrier.current
+    if (!canWrite.current) throw new Error('Local data is read-only.')
     const before = snapshotRef.current
     const prior = before.data
     const previousMatch = prior.matches.find(item => item.id === match.id)
@@ -257,6 +289,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return superseded ? { ...durability, superseded: true as const } : durability
   }), [persistLatest, publishSnapshot])
   const saveDraftMatch = useCallback(function saveDraftMatch(match: Match) {
+    if (!canWrite.current) return
     if (importing.current) { afterImport.current.push(() => saveDraftMatch(match)); return }
     if (finalizingDraftIds.current.has(match.id)) return
     const current = snapshotRef.current
@@ -276,6 +309,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     update((prev) => ({ ...prev, draftMatch: undefined }))
   }, [update])
   const importAppState = useCallback(async (json: string) => {
+    if (!canWrite.current) throw new Error('Local data is read-only.')
     if (importing.current) throw new Error('An import is already in progress. Please retry when it finishes.')
     importing.current = true
     let releaseImport!: () => void
@@ -311,6 +345,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const value = useMemo<StoreValue>(
     () => ({
       ...state,
+      readOnly,
+      recovery: readOnly ? { ...storageDiagnostic, retry: retryHydration } : undefined,
       competitionRevisions: snapshot.competitionRevisions,
       competitionCacheOwner,
       teamCatalogRevision: snapshot.teamCatalogRevision,
@@ -396,11 +432,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         update(prev => ({ ...prev, competitionStates: [...(prev.competitionStates ?? []).filter(item => item.id !== completion.id), completion] }))
       },
     }),
-    [state, snapshot.competitionRevisions, snapshot.teamCatalogRevision, competitionCacheOwner, update, saveDraftMatch, clearDraftMatch, saveMatchDurably, importAppState, persistenceStatus, retryPersistence],
+    [state, readOnly, storageDiagnostic, retryHydration, snapshot.competitionRevisions, snapshot.teamCatalogRevision, competitionCacheOwner, update, saveDraftMatch, clearDraftMatch, saveMatchDurably, importAppState, persistenceStatus, retryPersistence],
   )
 
   if (hydration === 'loading') return <BootstrapShell />
-  if (hydration === 'error') return <StartupRecovery onRetry={() => setAttempt(value => value + 1)} />
+  if (hydration === 'error' || readOnly && !safeMode) return <StartupRecovery phase="Local Data Loading" {...storageDiagnostic} onRetry={retryHydration} onSafeMode={hydration === 'error' && safeMode ? undefined : () => {
+    if (hydration === 'error') retryHydration()
+  }} />
 
   return <StoreContext.Provider value={value}>{children}{persistenceStatus === 'error' && <div role="alert" className="fixed inset-x-3 bottom-24 z-50 mx-auto max-w-md rounded-xl border border-red-400/40 bg-zinc-900 p-4 text-sm text-white shadow-xl"><p>Save failed. Your latest changes are still open but have not been safely stored. Keep the app open and retry.</p><button type="button" className="mt-3 rounded-lg bg-white px-4 py-2 font-semibold text-black" onClick={() => { void retryPersistence() }}>Retry save</button></div>}</StoreContext.Provider>
 }

@@ -1,41 +1,35 @@
-import { StrictMode } from 'react'
+﻿import { StrictMode, useLayoutEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
-import App from './App.tsx'
-import { StoreProvider } from './store.tsx'
-import { StartupBoundary } from './components/StartupBoundary.tsx'
+import App from './App'
+import { StoreProvider } from './store'
+import { StartupBoundary, StartupModeProvider } from './components/StartupBoundary'
+import { AuthProvider } from './lib/auth'
 import { APP_VERSION } from './config'
 
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js?v=${APP_VERSION}`, { scope: import.meta.env.BASE_URL })
-  })
-}
-
-import { AuthProvider } from './lib/auth'
-
-// Safari's non-standard gesture events cover installed-PWA pinch gestures that
-// are not consistently governed by the viewport meta tag alone.
 for (const eventName of ['gesturestart', 'gesturechange', 'gestureend']) {
   document.addEventListener(eventName, event => event.preventDefault(), { passive: false })
+}
+
+export function Tracker() {
+  useLayoutEffect(() => { window.__footballTrackerMarkMounted?.() }, [])
+  return <StartupModeProvider>
+    <StartupBoundary>
+      <AuthProvider>
+        <StoreProvider>
+          <StartupBoundary><App /></StartupBoundary>
+        </StoreProvider>
+      </AuthProvider>
+    </StartupBoundary>
+  </StartupModeProvider>
 }
 
 try {
   const root = document.getElementById('root')
   if (!root) throw new Error('Missing application root')
-  createRoot(root).render(
-    <StrictMode>
-      <StartupBoundary>
-        <AuthProvider>
-          <StoreProvider>
-            <App />
-          </StoreProvider>
-        </AuthProvider>
-      </StartupBoundary>
-    </StrictMode>,
-  )
-  window.__footballTrackerMarkMounted?.()
+  const release = document.querySelector<HTMLMetaElement>('meta[name="football-tracker-release"]')?.content
+  if (release && release !== APP_VERSION) window.__footballTrackerBootError?.('APP_VERSION_MISMATCH')
+  else createRoot(root).render(<StrictMode><Tracker /></StrictMode>)
 } catch {
-  // The inline index.html fallback was installed before this module loaded.
-  window.__footballTrackerBootError?.()
+  window.__footballTrackerBootError?.('APP_MOUNT_FAILED')
 }

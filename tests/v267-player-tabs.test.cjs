@@ -151,7 +151,7 @@ test('App captures tab scroll before replacement and immediate navigation/Back r
   // App callbacks are exercised with their real hooks and navigation helpers;
   // unrelated child pages are inert and never read storage or cloud modules.
   const source = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8')
-  for (const match of source.matchAll(/import \{ ([^}]+) \} from '(\.\/(?:screens\/[^']+|components\/(?:BottomNav|FloatingScrollToTop|StartupBoundary)))'/g)) overrides[match[2]] = Object.fromEntries(match[1].split(',').map(name => [name.trim(), function AppChild() {}]))
+  for (const match of source.matchAll(/import \{ ([^}]+) \} from '(\.\/(?:screens\/[^']+|components\/(?:BottomNav|FloatingScrollToTop|StartupBoundary)))'/g)) overrides[match[2]] = Object.fromEntries(match[1].split(',').map(name => [name.trim(), name.trim() === 'useStartupMode' ? () => ({ safeMode: false }) : function AppChild() {}]))
   const h = screenHarness(root, 'App.tsx', 'App', s, overrides)
   let tree = h.render({}); h.effects[0](); tree = h.render({})
   const surface = { scrollTop: 1200 }, surfaceNode = nodes(tree, n => n.props?.className?.includes('app-content'))[0]
@@ -188,7 +188,7 @@ function pendingRestorationApp() {
     './lib/scrollRestoration': { restoreScrollWhenReachable: (container, top, _request, _cancel, maxFrames, options) => restoration.restoreScrollWhenReachable(container, top, callback => { frames.set(++nextFrame, callback); return nextFrame }, id => frames.delete(id), maxFrames, options) },
   }
   const source = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8')
-  for (const match of source.matchAll(/import \{ ([^}]+) \} from '(\.\/(?:screens\/[^']+|components\/(?:BottomNav|FloatingScrollToTop|StartupBoundary)))'/g)) overrides[match[2]] = Object.fromEntries(match[1].split(',').map(name => [name.trim(), function AppChild() {}]))
+  for (const match of source.matchAll(/import \{ ([^}]+) \} from '(\.\/(?:screens\/[^']+|components\/(?:BottomNav|FloatingScrollToTop|StartupBoundary)))'/g)) overrides[match[2]] = Object.fromEntries(match[1].split(',').map(name => [name.trim(), name.trim() === 'useStartupMode' ? () => ({ safeMode: false }) : function AppChild() {}]))
   const h = screenHarness(root, 'App.tsx', 'App', s, overrides)
   let tree = h.render({}), cleanup
   h.effects[0](); tree = h.render({}); nodes(tree, n => n.props?.className?.includes('app-content'))[0].props.ref.current = surface

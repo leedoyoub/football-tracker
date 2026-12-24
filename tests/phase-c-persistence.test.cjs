@@ -25,14 +25,16 @@ async function harness({ cloudFailure = false } = {}) {
   }, useCallback: (fn, deps) => hooks.useMemo(() => fn, deps), useEffect: (fn, deps) => {
     const index = cursor++; const old = slots[index]; if (!old || deps.some((value, i) => !Object.is(value, old[i]))) { slots[index] = deps; effects.push(fn) }
   } }
+  hooks.useLayoutEffect = hooks.useEffect
   global.localStorage = { getItem: key => { if (fail === 'access') throw new Error('SecurityError'); return entries[key] ?? null }, setItem: (key, value) => { if (key === 'football-tracker-v1') { writes++; if (fail) throw new Error(fail === 'access' ? 'SecurityError' : 'QuotaExceededError') } entries[key] = value } }
   global.setTimeout = (fn, delay) => { assert.equal(delay, 450); timers.set(++timerId, fn); return timerId }
   global.clearTimeout = id => timers.delete(id)
   Module._load = function(request, parent, main) {
     if (request === 'react') return hooks
+    if (request === './lib/supabase') return { isCloudSyncEnabled: false }
     if (request === './lib/auth') return { useAuth: () => ({ user: null }) }
     if (request === './lib/sync') return { SyncManager: { queueStateChange: async (prev, next) => { clouds.push({ prev, next }); if (cloudFailure) throw new Error('Network unavailable') }, syncNow: async () => {} } }
-    if (request === './components/StartupBoundary') return { BootstrapShell: () => null, StartupRecovery: () => null }
+    if (request === './components/StartupBoundary') return { BootstrapShell: () => null, StartupRecovery: () => null, useStartupMode: () => ({ safeMode: false }) }
     return originalLoad.call(this, request, parent, main)
   }
   delete require.cache[require.resolve('../src/store.tsx')]

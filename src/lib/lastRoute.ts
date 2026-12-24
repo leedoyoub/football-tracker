@@ -227,7 +227,7 @@ function restoredScreenState(view: View, value: unknown, state: AppState): Scree
   return fallback
 }
 
-export function loadLastNavigationEntry(state: AppState, target = storage()): NavigationEntry {
+export function loadLastNavigationEntry(state: AppState, target = storage(), onFailure?: () => void): NavigationEntry {
   if (!target) return createNavigationEntry({ name: 'home' })
   try {
     const raw = target.getItem(LAST_ROUTE_STORAGE_KEY)
@@ -241,6 +241,7 @@ export function loadLastNavigationEntry(state: AppState, target = storage()): Na
       : restoredScreenState(view, wrapped ? parsed.screenState : null, state)
     return createNavigationEntry(view, screenState, screenState.name === 'player' ? screenState.tabScrollTop[screenState.tab] : 0)
   } catch {
+    onFailure?.()
     return createNavigationEntry({ name: 'home' })
   }
 }

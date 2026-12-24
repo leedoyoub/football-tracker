@@ -20,7 +20,7 @@ test('startup and quota handling never remove existing recovery snapshots', () =
 })
 
 test('the canonical local storage key survives the revision-14 rating update', () => {
-  const repository = fs.readFileSync('src/lib/repository.ts', 'utf8')
+  const repository = fs.readFileSync('src/lib/storageKeys.ts', 'utf8')
   const revision = fs.readFileSync('src/engine/ratingRevision.ts', 'utf8')
   const supabase = fs.readFileSync('src/lib/supabase.ts', 'utf8')
   assert.match(repository, /STORAGE_KEY\s*=\s*'football-tracker-v1'/)

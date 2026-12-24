@@ -1,4 +1,4 @@
 interface Window {
-  __footballTrackerBootError?: () => void
+  __footballTrackerBootError?: (code?: string) => void
   __footballTrackerMarkMounted?: () => void
 }

@@ -1,10 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { getSupabase, isSupabaseConfigured } from './supabase'
 import { oauthRedirectUrl } from './oauthRedirect'
 import { clearLastRoute } from './lastRoute'
-import { clearSupabaseAuthCallbackHash } from './oauthCallback'
+import { clearSupabaseAuthCallbackHash, hasOAuthReturn } from './oauthCallback'
 import { saveLocalModePreference } from './localMode'
+import { singleFlight, StartupTimeout, within } from './startup'
 import type { Session, User } from '@supabase/supabase-js'
 
 interface AuthContextType {
@@ -12,6 +13,7 @@ interface AuthContextType {
   user: User | null
   loading: boolean
   startupError: boolean
+  diagnostic: { code: string; elapsed: number } | null
   signInWithGoogle: () => Promise<void>
   signOut: () => Promise<void>
   retryStartup: () => void
@@ -22,16 +24,28 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
   startupError: false,
+  diagnostic: null,
   signInWithGoogle: async () => {},
   signOut: async () => {},
   retryStartup: () => {},
 })
 
+const AUTH_TIMEOUT_MS = 6500
+const getInitialSession = singleFlight(async (callback: boolean) => {
+  const client = getSupabase()
+  if (!client) throw new Error('Supabase client is unavailable')
+  if (callback && (await client.auth.initialize()).error) throw new OAuthStartupError()
+  return await client.auth.getSession()
+})
+class OAuthStartupError extends Error {}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null)
   const [loading, setLoading] = useState(true)
-  const [startupError, setStartupError] = useState(false)
+  const [diagnostic, setDiagnostic] = useState<AuthContextType['diagnostic']>(null)
   const [attempt, setAttempt] = useState(0)
+  const resumeRetried = useRef(false)
+  const retryStartup = useCallback(() => setAttempt(value => value + 1), [])
 
   useEffect(() => {
     if (!isSupabaseConfigured) {
@@ -42,8 +56,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let active = true
     let initialSessionResolved = false
     let unsubscribe: (() => void) | undefined
+    const started = performance.now()
+    const callback = hasOAuthReturn(window.location)
     setLoading(true)
-    setStartupError(false)
+    setDiagnostic(null)
 
     const resolveInitialSession = async () => {
       try {
@@ -64,17 +80,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         unsubscribe = () => subscription.unsubscribe()
         // In supabase-js v2 this awaits detectSessionInUrl initialization,
         // including the implicit hash callback used by this app.
-        const { data: { session }, error } = await client.auth.getSession()
+        let { data: { session }, error } = await within(getInitialSession(callback), AUTH_TIMEOUT_MS)
+        if (active && error?.name === 'AuthRetryableFetchError' && navigator.onLine) {
+          const retry = await within(getInitialSession(callback), AUTH_TIMEOUT_MS)
+          session = retry.data.session
+          error = retry.error
+        }
         if (error) throw error
         if (!active) return
         initialSessionResolved = true
         setSession(session)
         if (session) clearSupabaseAuthCallbackHash()
-      } catch {
+      } catch (error) {
         if (!active) return
-        // Do not log the thrown object: provider errors can contain URL data.
-        console.error('[Football Tracker auth] Unable to resolve authentication startup.')
-        setStartupError(true)
+        const code = error instanceof StartupTimeout ? 'AUTH_TIMEOUT' : error instanceof OAuthStartupError ? 'AUTH_CALLBACK_FAILED' : 'AUTH_SESSION_FAILED'
+        setDiagnostic({ code, elapsed: performance.now() - started })
       } finally {
         if (active) setLoading(false)
       }
@@ -87,15 +107,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [attempt])
 
-  const retryStartup = useCallback(() => setAttempt(value => value + 1), [])
+  useEffect(() => {
+    if (!diagnostic || loading) return
+    const resume = () => {
+      if (resumeRetried.current || document.visibilityState !== 'visible' || !navigator.onLine) return
+      resumeRetried.current = true
+      retryStartup()
+    }
+    window.addEventListener('online', resume)
+    window.addEventListener('pageshow', resume)
+    document.addEventListener('visibilitychange', resume)
+    return () => {
+      window.removeEventListener('online', resume)
+      window.removeEventListener('pageshow', resume)
+      document.removeEventListener('visibilitychange', resume)
+    }
+  }, [diagnostic, loading, retryStartup])
 
   const signInWithGoogle = async () => {
-    const client = getSupabase()
-    if (!client) return
-    await client.auth.signInWithOAuth({
-      provider: 'google',
-      options: { redirectTo: oauthRedirectUrl(window.location.origin, import.meta.env.BASE_URL) },
-    })
+    const started = performance.now()
+    try {
+      const client = getSupabase()
+      if (!client) return
+      const { data, error } = await within(client.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo: oauthRedirectUrl(window.location.origin, import.meta.env.BASE_URL), skipBrowserRedirect: true },
+      }), AUTH_TIMEOUT_MS)
+      if (error) throw error
+      if (data.url) window.location.assign(data.url)
+    } catch (error) {
+      setDiagnostic({ code: error instanceof StartupTimeout ? 'AUTH_TIMEOUT' : 'AUTH_SIGN_IN_FAILED', elapsed: performance.now() - started })
+    }
   }
 
   const signOut = async () => {
@@ -111,7 +153,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ session, user: session?.user ?? null, loading, startupError, signInWithGoogle, signOut, retryStartup }}>
+    <AuthContext.Provider value={{ session, user: session?.user ?? null, loading, startupError: diagnostic !== null, diagnostic, signInWithGoogle, signOut, retryStartup }}>
       {children}
     </AuthContext.Provider>
   )

@@ -20,7 +20,7 @@ test('v2.5.13 full News, Latest Changes, official Awards and Records survive edi
     for (const season of ['Season 1', 'Season 2']) assertOfficialAwardPolicy(current.officialSeasonModel(s.teams, s.players, matches, s.competitionStates, season), old.officialSeasonModel(s.teams, s.players, matches, s.competitionStates, season), s.players, matches, season, s.teams, s.competitionStates)
   }
 })
-test('rating calculations, competition, durability and scroll sources remain identical', () => {
+test('rating calculations, competition and scroll sources remain identical', () => {
   // v2.6.1 explicitly changes award ties and extends types/navigation for History.
   // Their preserved behavior is checked by v261-equivalence and navigation tests.
   // v2.6.5 explicitly changes awardRules' derived candidate fields; independent
@@ -30,7 +30,7 @@ test('rating calculations, competition, durability and scroll sources remain ide
   // saved identity and draft preservation; durable serializers remain exact.
   // v2611-equivalence compares raw UnitRecords, timeline normalization and
   // persistence validation against independent baseline implementations.
-  for (const file of ['engine/rating.ts', 'engine/ratingRevision.ts', 'engine/constants.ts', 'engine/competitionSelectors.ts', 'engine/standings.ts', 'engine/competitionContext.ts', 'engine/competitionRevision.ts', 'lib/repository.ts', 'lib/scrollCheckpoint.ts', 'lib/cardWindow.ts', 'screens/TeamsScreen.tsx']) {
+  for (const file of ['engine/rating.ts', 'engine/ratingRevision.ts', 'engine/constants.ts', 'engine/competitionSelectors.ts', 'engine/standings.ts', 'engine/competitionContext.ts', 'engine/competitionRevision.ts', 'lib/scrollCheckpoint.ts', 'lib/cardWindow.ts', 'screens/TeamsScreen.tsx']) {
     const read = root => fs.readFileSync(path.join(root, 'src', file), 'utf8').replaceAll('\r\n', '\n')
       // v2.6.2 permits progress values to wrap inside the same-sized cards.
       .replaceAll('<dd className="min-w-0 text-right font-bold text-zinc-100">', '<dd className="font-bold text-zinc-100">')

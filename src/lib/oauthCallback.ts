@@ -11,6 +11,12 @@ export function hasSupabaseAuthCallbackHash(hash: string): boolean {
   return AUTH_CALLBACK_KEYS.some(key => params.has(key))
 }
 
+export function hasOAuthReturn(location: Pick<Location, 'hash' | 'search'>): boolean {
+  return hasSupabaseAuthCallbackHash(location.hash) ||
+    new URLSearchParams(location.hash.slice(1)).has('error') ||
+    ['code', 'error'].some(key => new URLSearchParams(location.search).has(key))
+}
+
 export function clearSupabaseAuthCallbackHash(
   location: Pick<Location, 'hash' | 'pathname' | 'search'> = window.location,
   browserHistory: Pick<History, 'state' | 'replaceState'> = window.history,

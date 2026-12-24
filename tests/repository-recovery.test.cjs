@@ -23,7 +23,7 @@ test('valid local Match history hydrates even when IndexedDB cannot mirror it', 
 })
 
 test('legacy aliases are recovery-only and APP_VERSION never becomes a Match storage key', () => {
-  const source = fs.readFileSync(require.resolve('../src/lib/repository.ts'), 'utf8')
+  const source = fs.readFileSync(require.resolve('../src/lib/storageKeys.ts'), 'utf8')
   for (const key of ['football-tracker-data', 'football-tracker', 'football-tracker-v2']) assert(source.includes(key), key)
   assert(source.includes("STORAGE_KEY = 'football-tracker-v1'"))
   assert(!source.includes('APP_VERSION'))

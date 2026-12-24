@@ -1,20 +1,14 @@
 import { POSITIONS, type AppState, type Player } from '../types';
-import { getFromIndexedDB, saveToIndexedDB } from './db';
+import { saveToIndexedDB } from './db';
+import { readLocalCopy, readMirrorCopy, type DataCopy } from './recoveryBackup';
+import { BACKUP_KEY, EMERGENCY_PREFIX, MAX_SNAPSHOTS, recoveryKeys, STORAGE_KEY } from './storageKeys';
+export { STORAGE_KEY, LEGACY_STORAGE_KEYS } from './storageKeys';
 import { validateState } from './validation';
 import { sanitizeDraftLifecycle } from './draftLifecycle';
 import { reconcileChampionsPairingIds } from '../engine/competition';
 import { normalizeMatchCompetitionIdentity } from '../engine/competitionContext';
 import { measureInDevelopment } from './developmentMeasurement'
 
-// This is a durable data namespace, deliberately independent from app and
-// derived-engine versions.  Never turn a release number into a storage key.
-export const STORAGE_KEY = 'football-tracker-v1';
-// Read-only compatibility aliases for early/local development builds.  A valid
-// payload is never deleted or rewritten at its original key during recovery.
-export const LEGACY_STORAGE_KEYS = ['football-tracker-data', 'football-tracker', 'football-tracker-v2'] as const;
-const BACKUP_KEY = 'football-tracker-v1-backup';
-const EMERGENCY_PREFIX = 'football-tracker-emergency-';
-const MAX_SNAPSHOTS = 5;
 export type DurableSaveResult = { primarySaved: true; mirrorSaved: boolean; mirrorError?: string }
 
 /** Parse and normalize without changing durable storage or the live Store. */
@@ -43,61 +37,58 @@ function preserveRecoveryCopies(current: string | null) {
   } catch { /* Primary storage verification below remains authoritative. */ }
 }
 export function preservePreImportBackup() {
-  const current = safelyRead(STORAGE_KEY)
-  if (!current) return
-  try { localStorage.setItem(BACKUP_KEY, current) } catch { throw new Error('Unable to preserve the current data before import.') }
+  try {
+    const current = localStorage.getItem(STORAGE_KEY)
+    if (current !== null) localStorage.setItem(BACKUP_KEY, current)
+  } catch { throw new Error('Unable to preserve the current data before import.') }
 }
 function isQuotaError(error: unknown) { return error instanceof Error && /quota|capacity/i.test(error.name + error.message) }
-export const LocalRepository = {
-  async getAppState(): Promise<AppState | null> {
-    // localStorage is written synchronously before IndexedDB. Prefer it on a
-    // cold restart so the last user action also survives an iOS/PWA kill while
-    // an IndexedDB transaction was still settling.
-    const sources = [
-      () => Promise.resolve(localStorage.getItem(STORAGE_KEY)),
-      () => getFromIndexedDB(STORAGE_KEY),
-      () => Promise.resolve(localStorage.getItem(BACKUP_KEY)),
-      ...Array.from({ length: MAX_SNAPSHOTS }, (_, i) => () => Promise.resolve(localStorage.getItem(`${EMERGENCY_PREFIX}${i + 1}`))),
-      ...LEGACY_STORAGE_KEYS.map(key => () => Promise.resolve(localStorage.getItem(key))),
-    ];
+type HydratedState =
+  | { mode: 'writable' | 'read-only'; state: AppState; code?: string }
+  | { mode: 'writable'; state: null; code?: undefined };
 
-    let readableEmptySource = false;
-    let existingPayload = false;
-    let primaryUnavailable = false;
-    for (const getSource of sources) {
-      try {
-        const raw = await getSource();
-        if (!raw) { readableEmptySource = true; continue; }
-        existingPayload = true;
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        if (validateState(parsed)) {
-          // Migration: Ensure player position is valid
-          const migrated = sanitizeDraftLifecycle({
-            ...parsed,
-            teams: parsed.teams,
-            players: parsed.players.map((player: Player) => ({
-              ...player,
-              position: POSITIONS.includes(player.position) ? player.position : 'CM',
-              teamIds: player.teamIds ?? (player.teamId ? [player.teamId] : [])
-            })),
-          });
-          const migratedState: AppState = { ...migrated, matches: reconcileChampionsPairingIds(migrated.matches.map(normalizeMatchCompetitionIdentity), migrated.competitionStates) };
-          // Mirroring a recovered browser-storage payload into IndexedDB is a
-          // resilience enhancement, never a prerequisite for reading history.
-          // Private mode, quota pressure, or a blocked database must not make a
-          // valid local Match history look like an empty app.
-          if (typeof raw === 'string') void saveToIndexedDB(STORAGE_KEY, migratedState).catch(() => {})
-          return migratedState;
-        }
-      } catch {
-        if (getSource === sources[0]) primaryUnavailable = true;
-        console.error('[Football Tracker storage] Recovery source unavailable or invalid.');
-      }
+export class LocalDataError extends Error {
+  readonly code: string;
+  constructor(code: string) { super('Local storage recovery failed.'); this.code = code; }
+}
+
+function hydrated(state: AppState): AppState {
+  const normalized = sanitizeDraftLifecycle({
+    ...state,
+    players: state.players.map((player: Player) => ({
+      ...player,
+      position: POSITIONS.includes(player.position) ? player.position : 'CM',
+      teamIds: player.teamIds ?? (player.teamId ? [player.teamId] : []),
+    })),
+  });
+  return { ...normalized, matches: reconcileChampionsPairingIds(normalized.matches.map(normalizeMatchCompetitionIdentity), normalized.competitionStates) };
+}
+
+export const LocalRepository = {
+  async loadAppState(): Promise<HydratedState> {
+    const primary = readLocalCopy(STORAGE_KEY);
+    if (primary.kind === 'valid') return { mode: 'writable', state: hydrated(primary.state) };
+
+    const mirror = await readMirrorCopy();
+    const codes: Record<DataCopy['kind'], string> = {
+      empty: '', valid: '', invalid: 'LOCAL_DATA_INVALID', unavailable: 'LOCAL_STORAGE_UNAVAILABLE', timeout: 'INDEXEDDB_TIMEOUT',
+    };
+    const mirrorCode = mirror.kind === 'unavailable' ? 'INDEXEDDB_UNAVAILABLE' : codes[mirror.kind];
+    let code = codes[primary.kind] || mirrorCode;
+    if (mirror.kind === 'valid') return { mode: 'read-only', state: hydrated(mirror.state), code: code || 'RECOVERY_COPY_ONLY' };
+
+    for (const [key] of recoveryKeys) {
+      const backup = readLocalCopy(key);
+      if (backup.kind === 'valid') return { mode: 'read-only', state: hydrated(backup.state), code: code || 'RECOVERY_COPY_ONLY' };
+      code ||= codes[backup.kind];
     }
-    // An inaccessible or damaged data namespace is a recovery condition, not
-    // evidence of a fresh install. Never let startup overwrite it as empty.
-    if (primaryUnavailable || !readableEmptySource || existingPayload) throw new Error('Local storage recovery failed. Existing data has not been changed.');
-    return null;
+
+    if (code) throw new LocalDataError(code);
+    return { mode: 'writable', state: null };
+  },
+
+  async getAppState(): Promise<AppState | null> {
+    return (await this.loadAppState()).state;
   },
 
   async saveAppState(state: AppState): Promise<DurableSaveResult> {
@@ -108,7 +99,8 @@ export const LocalRepository = {
     let serialized: string
     try { serialized = measureInDevelopment('JSON.stringify', () => JSON.stringify(state)) } catch { throw new Error('Primary storage serialization failed.') }
 
-    const current = safelyRead(STORAGE_KEY)
+    let current: string | null
+    try { current = localStorage.getItem(STORAGE_KEY) } catch { throw new Error('Primary storage save failed: existing data could not be read.') }
     const writePrimary = () => measureInDevelopment('localStorage write/read-back', () => {
       localStorage.setItem(STORAGE_KEY, serialized)
       const readBack = localStorage.getItem(STORAGE_KEY)

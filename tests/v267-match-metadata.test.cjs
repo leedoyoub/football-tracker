@@ -18,9 +18,9 @@ const convert = (match, type, season = 'Season 1', extra = {}) => {
 }
 async function storeHarness(data, save = async () => ({ primarySaved: true, mirrorSaved: false })) {
   const repository = require('../src/lib/repository.ts')
-  const h = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null }, './lib/repository': { ...repository, LocalRepository: { getAppState: async () => data, saveAppState: save } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
-  h.render({ children: null }); h.effects[0](); await Promise.resolve(); await Promise.resolve()
-  return { ...h, value: () => h.render({ children: null }).props.value }
+  const h = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './lib/supabase': { isCloudSyncEnabled: false }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null, useStartupMode: () => ({ safeMode: false }) }, './lib/repository': { ...repository, LocalRepository: { loadAppState: async () => ({ mode: 'writable', state: data }), saveAppState: save } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
+  h.render({ children: null }); h.effects[0](); await new Promise(setImmediate)
+  return { ...h, value: () => { const tree = h.render({ children: null }); h.effects[1](); return tree.props.value } }
 }
 
 test('durable metadata edit rejects an occupied League destination before a primary write', async () => {

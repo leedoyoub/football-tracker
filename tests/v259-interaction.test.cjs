@@ -172,9 +172,10 @@ test('duplicate Draft checkpoints preserve identity, one 450ms timer, changed me
   global.setTimeout = (fn, delay) => { timers.set(++id, { fn, delay }); return id }; global.clearTimeout = key => timers.delete(key)
   try {
     const repository = require('../src/lib/repository.ts')
-    const store = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null }, './lib/repository': { ...repository, LocalRepository: { getAppState: async () => state, saveAppState: async next => { saved.push(next); return { primarySaved: true, mirrorSaved: true } } } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
-    store.render({ children: null }); store.effects[0](); await Promise.resolve(); await Promise.resolve()
+    const store = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './lib/supabase': { isCloudSyncEnabled: false }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null, useStartupMode: () => ({ safeMode: false }) }, './lib/repository': { ...repository, LocalRepository: { loadAppState: async () => ({ mode: 'writable', state }), saveAppState: async next => { saved.push(next); return { primarySaved: true, mirrorSaved: true } } } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
+    store.render({ children: null }); store.effects[0](); await new Promise(setImmediate)
     let value = store.render({ children: null }).props.value
+    store.effects[1]()
     const draft = { ...fixture.matches[0], id: 'pending', fulltimeOpponentSotAutoLinked: true }
     value.saveDraftMatch(draft); value = store.render({ children: null }).props.value
     const changes = store.stateChanges; const timer = [...timers.values()][0]
@@ -197,9 +198,10 @@ test('an identical Draft retries a failed primary save without resetting a pendi
   global.setTimeout = (fn, delay) => { timers.set(++id, { fn, delay }); return id }; global.clearTimeout = key => timers.delete(key)
   try {
     const repository = require('../src/lib/repository.ts')
-    const store = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null }, './lib/repository': { ...repository, LocalRepository: { getAppState: async () => state, saveAppState: async () => { if (++writes === 1) throw new Error('temporary primary failure'); return { primarySaved: true, mirrorSaved: true } } } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
-    store.render({ children: null }); store.effects[0](); await Promise.resolve(); await Promise.resolve()
+    const store = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './lib/supabase': { isCloudSyncEnabled: false }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null, useStartupMode: () => ({ safeMode: false }) }, './lib/repository': { ...repository, LocalRepository: { loadAppState: async () => ({ mode: 'writable', state }), saveAppState: async () => { if (++writes === 1) throw new Error('temporary primary failure'); return { primarySaved: true, mirrorSaved: true } } } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
+    store.render({ children: null }); store.effects[0](); await new Promise(setImmediate)
     let value = store.render({ children: null }).props.value
+    store.effects[1]()
     const draft = { ...fixture.matches[0], id: 'retry-draft' }
     value.saveDraftMatch(draft); value = store.render({ children: null }).props.value
     const identity = value.draftMatch; const changes = store.stateChanges
@@ -228,9 +230,10 @@ test('an identical Draft resumes its checkpoint after a failed final save cancel
   global.setTimeout = (fn, delay) => { timers.set(++id, { fn, delay }); return id }; global.clearTimeout = key => timers.delete(key)
   try {
     const repository = require('../src/lib/repository.ts')
-    const store = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null }, './lib/repository': { ...repository, LocalRepository: { getAppState: async () => state, saveAppState: async () => { throw new Error('temporary final failure') } } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
-    store.render({ children: null }); store.effects[0](); await Promise.resolve(); await Promise.resolve()
+    const store = screenHarness(root, 'store.tsx', 'StoreProvider', {}, { './lib/auth': { useAuth: () => ({ user: null }) }, './lib/supabase': { isCloudSyncEnabled: false }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null, useStartupMode: () => ({ safeMode: false }) }, './lib/repository': { ...repository, LocalRepository: { loadAppState: async () => ({ mode: 'writable', state }), saveAppState: async () => { throw new Error('temporary final failure') } } }, './lib/sync': { SyncManager: { queueStateChange: async () => {}, syncNow: async () => {} } } })
+    store.render({ children: null }); store.effects[0](); await new Promise(setImmediate)
     let value = store.render({ children: null }).props.value
+    store.effects[1]()
     const draft = { ...fixture.matches[0], id: 'failed-final' }
     value.saveDraftMatch(draft); value = store.render({ children: null }).props.value
     await assert.rejects(value.saveMatchDurably(draft), /temporary final failure/)
@@ -338,7 +341,7 @@ test('App merges a late plot-only checkpoint with newer Matchday state and flush
   const store = performanceFixture(1)
   const state = { ...navigation.defaultScreenState({ name: 'competition' }), leagueMenu: 'history', historyComparedTeamIds: [store.teams[0].id], historyMatchday: 1, historyPlotScrollLeft: 0 }
   host.entries.set('football-tracker-last-route', JSON.stringify({ version: 2, view: { name: 'competition', season: 'Season 1' }, screenState: state }))
-  const overrides = { './store': { useStore: () => store }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null }, './lib/auth': { useAuth: () => ({ user: null, loading: false, startupError: false }) }, './lib/supabase': { isSupabaseConfigured: false } }
+  const overrides = { './store': { useStore: () => store }, './components/StartupBoundary': { BootstrapShell: () => null, StartupRecovery: () => null, useStartupMode: () => ({ safeMode: false }) }, './lib/auth': { useAuth: () => ({ user: null, loading: false, startupError: false }) }, './lib/supabase': { isSupabaseConfigured: false } }
   for (const match of fs.readFileSync('src/App.tsx', 'utf8').matchAll(/import \{ (\w+) \} from '(\.\/screens\/[^']+)'/g)) overrides[match[2]] = { [match[1]]: function ScreenBoundary() {} }
   const app = screenHarness(root, 'App.tsx', 'App', store, overrides)
   app.render({}); app.effects.forEach(fn => fn())

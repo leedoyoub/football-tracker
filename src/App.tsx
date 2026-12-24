@@ -35,7 +35,7 @@ import { isSupabaseConfigured } from './lib/supabase'
 import { AuthEntryScreen } from './screens/AuthEntryScreen'
 import { loadLastNavigationEntry, saveLastRoute } from './lib/lastRoute'
 import { canUseApp, shouldRestoreLastRoute, startupScreen } from './lib/startup'
-import { BootstrapShell, StartupRecovery } from './components/StartupBoundary'
+import { BootstrapShell, StartupRecovery, useStartupMode } from './components/StartupBoundary'
 import { appContentOverflowClass } from './lib/routeLayout'
 import { loadLocalModePreference, saveLocalModePreference } from './lib/localMode'
 import { backFromTeamDetailEntries, changePlayerTab, closeTransientWorkflow, completeTransientWorkflowToBrowse, createNavigationEntry, enterTransientWorkflow, navigateBrowseEntry, popNavigationEntry, replaceNavigationEntry, resetNavigationEntries, updateCurrentScreenState } from './lib/navigation'
@@ -45,19 +45,24 @@ import { resetCompetitionTypeScroll } from './lib/competitionTypeScroll'
 import { resolvePlayerDestination } from './lib/playerNavigation'
 import { resetCompetitionSeasonState } from './lib/competitionScreenState'
 import { attachEdgeSwipeBack, hasEdgeBack, usesNativeEdgeBack } from './lib/edgeSwipeBack'
+import { hasOAuthReturn } from './lib/oauthCallback'
 
 export default function App() {
-  const { user, loading, startupError, signInWithGoogle, retryStartup } = useAuth()
+  const { user, loading, startupError, diagnostic, signInWithGoogle, retryStartup } = useAuth()
   const store = useStore()
+  const { safeMode, resumeFromHome } = useStartupMode()
   const { matches, competitionStates = [] } = store
-  const seasons = useMemo(() => {
+  function latestSeason() {
     const completedNextSeasons = competitionStates.filter(state => state.kind === 'season-complete').map(state => `Season ${Number(state.season.match(/\d+/)?.[0] ?? 1) + 1}`)
-    return [...new Set([...seasonsFromMatches(matches), ...competitionStates.map(state => state.season), ...completedNextSeasons])].sort((a, b) => Number(b.match(/\d+/)?.[0] ?? 0) - Number(a.match(/\d+/)?.[0] ?? 0))
-  }, [matches, competitionStates])
-  const [season, setSeason] = useState(seasons[0] ?? 'Season 1')
+    return [...new Set([...seasonsFromMatches(matches), ...competitionStates.map(state => state.season), ...completedNextSeasons])].sort((a, b) => Number(b.match(/\d+/)?.[0] ?? 0) - Number(a.match(/\d+/)?.[0] ?? 0))[0] ?? 'Season 1'
+  }
+  const [season, setSeason] = useState(() => safeMode ? 'Season 1' : latestSeason())
   const [history, setHistory] = useState<NavigationEntry[]>([createNavigationEntry({ name: 'home' })])
   const [localOnly, setLocalOnly] = useState(loadLocalModePreference)
+  const [explicitLocal, setExplicitLocal] = useState(false)
   const [routeRestored, setRouteRestored] = useState(false)
+  const [routeFailure, setRouteFailure] = useState<number | null>(null)
+  const oauthCallback = isSupabaseConfigured && !user && !explicitLocal && typeof window !== 'undefined' && hasOAuthReturn(window.location)
   const scrollRef = useRef<HTMLDivElement>(null)
   const restoreScroll = useRef(true)
   // A tab can navigate again before React replaces its outgoing DOM content.
@@ -66,23 +71,29 @@ export default function App() {
   const view = entry.view
   const edgeBack = useRef<() => void>(() => {})
   const startup = useMemo(
-    () => ({ authLoading: loading, authError: startupError, isSupabaseConfigured, hasUser: Boolean(user), localOnly, routeRestored }),
-    [loading, startupError, user, localOnly, routeRestored],
+    () => ({ authLoading: loading, authError: startupError, isSupabaseConfigured, hasUser: Boolean(user), localOnly, routeRestored, oauthCallback }),
+    [loading, startupError, user, localOnly, routeRestored, oauthCallback],
   )
 
   // StoreProvider only renders App after its local repository is ready. Waiting
   // for a resolved auth state prevents an old route from racing an OAuth return.
   useEffect(() => {
-    if (!shouldRestoreLastRoute(startup)) return
+    if (!shouldRestoreLastRoute(startup) || routeFailure !== null && !safeMode) return
     restoreScroll.current = true
-    setHistory([loadLastNavigationEntry(store)])
+    if (!safeMode) {
+      const started = performance.now()
+      let failed = false
+      const restored = loadLastNavigationEntry(store, undefined, () => { failed = true })
+      if (failed) { setRouteFailure(performance.now() - started); return }
+      setHistory([restored])
+    } else setHistory(resetNavigationEntries({ name: 'home' }))
     setRouteRestored(true)
-  }, [startup, store])
+  }, [startup, store, routeFailure, safeMode])
 
   useEffect(() => {
-    if (!routeRestored || loading || !canUseApp(startup)) return
+    if (safeMode || !routeRestored || !canUseApp(startup)) return
     saveLastRoute(view, store.draftMatch, undefined, entry.screenState)
-  }, [routeRestored, loading, startup, view, entry.screenState, store.draftMatch])
+  }, [safeMode, routeRestored, startup, view, entry.screenState, store.draftMatch])
 
   // Logging out must not leave a previously authenticated in-memory route ready
   // to reappear after the next sign-in. Persistent route state is cleared by
@@ -252,10 +263,28 @@ export default function App() {
     })
   }
 
+  function continueLocally() {
+    saveLocalModePreference()
+    setExplicitLocal(true)
+    setLocalOnly(true)
+  }
+
   const screen = startupScreen(startup)
-  if (screen === 'loading') return <StartupLoading />
-  if (screen === 'error') return <StartupError onRetry={retryStartup} />
-  if (screen === 'auth-entry') return <AuthEntryScreen onSignIn={() => { void signInWithGoogle() }} onContinue={() => { saveLocalModePreference(); setLocalOnly(true) }} />
+  if (screen === 'error') return <StartupRecovery phase="Authentication" code={diagnostic?.code} elapsed={diagnostic?.elapsed} onRetry={retryStartup} onSafeMode={safeMode ? undefined : () => {}} onLocalMode={continueLocally} />
+  if (routeFailure !== null && !safeMode && !routeRestored) return <StartupRecovery phase="Screen Restoration" code="SAVED_ROUTE_FAILED" elapsed={routeFailure} onRetry={() => setRouteFailure(null)} onSafeMode={() => {}} />
+  if (safeMode && (screen === 'auth-entry' || screen === 'loading' && !canUseApp(startup))) return <StartupRecovery onLocalMode={continueLocally}>
+    <p className="mt-2 text-sm text-zinc-300">Choose local mode to view verified records from this device.</p>
+  </StartupRecovery>
+  if (screen === 'loading') return <BootstrapShell message={loading ? 'Checking sign-in…' : 'Opening your tracker…'} />
+  if (screen === 'auth-entry') return <AuthEntryScreen onSignIn={() => { void signInWithGoogle() }} onContinue={continueLocally} />
+  if (safeMode) return <StartupRecovery phase={store.recovery ? 'Local Data Loading' : undefined} code={store.recovery?.code} elapsed={store.recovery?.elapsed} onRetry={store.recovery?.retry}>
+    <p className="mt-2 text-sm text-zinc-300">{matches.length} verified matches · {store.players.length} players · {store.teams.length} teams{store.draftMatch ? ' · Draft available' : ''}</p>
+    <p className="mt-2 text-sm text-zinc-400">{store.readOnly ? 'A recovery copy is available. Editing is disabled while the primary data is unavailable.' : 'Editing and statistics are paused in Safe Mode.'}</p>
+    {matches.length > 0 && <ul aria-label="Saved matches" className="mt-3 space-y-1 text-sm text-zinc-300">{matches.slice(-5).reverse().map(match => <li key={match.id}>
+      {store.teams.find(team => team.id === match.homeTeamId)?.name ?? 'Home'} vs {store.teams.find(team => team.id === match.awayTeamId)?.name ?? 'Away'} · {typeof match.date === 'string' ? match.date : ''}
+    </li>)}</ul>}
+    {!store.readOnly && <button type="button" className="mt-3 w-full rounded-xl bg-white px-4 py-3 text-sm font-bold text-black" onClick={() => { setSeason(latestSeason()); resumeFromHome() }}>Open Home</button>}
+  </StartupRecovery>
 
   return (
     <div className="min-h-[100dvh] bg-zinc-950">
@@ -303,12 +332,4 @@ export default function App() {
       </div>
     </div>
   )
-}
-
-function StartupLoading() {
-  return <BootstrapShell />
-}
-
-function StartupError({ onRetry }: { onRetry: () => void }) {
-  return <StartupRecovery onRetry={onRetry} />
 }
